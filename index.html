@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exclusion Screening Checker</title>
+<style>
+  :root {
+    --navy: #14284b; --gold: #b8923a; --bg: #f6f7fa; --card: #fff;
+    --ink: #1c2230; --muted: #667085; --line: #dde1ea;
+    --warn-bg: #fff6e0; --warn-ink: #7a5a00; --bad-bg: #fde8e8; --bad-ink: #9b1c1c;
+    --ok-bg: #e6f4ea; --ok-ink: #1e6b34;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0e1420; --card:#171f30; --ink:#e8ebf2; --muted:#9aa4b8; --line:#2a3550;
+            --warn-bg:#3a2f10; --warn-ink:#f1d27a; --bad-bg:#3d1a1a; --bad-ink:#f5a3a3;
+            --ok-bg:#16301f; --ok-ink:#8fd6a4; --navy:#9fb4e0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { background:#14284b; color:#fff; padding:20px 16px; border-bottom:4px solid var(--gold); }
+  header h1 { margin:0; font-size:1.3rem; }
+  header p { margin:4px 0 0; color:#c9d2e6; font-size:.9rem; }
+  main { max-width:900px; margin:0 auto; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:16px; margin-bottom:16px; }
+  .banner { padding:10px 14px; border-radius:8px; font-size:.9rem; margin-bottom:16px; }
+  .banner.ok { background:var(--ok-bg); color:var(--ok-ink); }
+  .banner.sample { background:var(--warn-bg); color:var(--warn-ink); }
+  textarea { width:100%; min-height:130px; padding:10px; font:inherit; color:var(--ink);
+             background:var(--bg); border:1px solid var(--line); border-radius:8px; resize:vertical; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  button { font:inherit; padding:9px 18px; border-radius:8px; border:0; cursor:pointer;
+           background:#14284b; color:#fff; }
+  button.secondary { background:transparent; color:var(--ink); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:default; }
+  .hint { color:var(--muted); font-size:.85rem; }
+  table { width:100%; border-collapse:collapse; font-size:.9rem; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:.8rem; text-transform:uppercase; letter-spacing:.03em; }
+  .tag { display:inline-block; padding:2px 9px; border-radius:999px; font-size:.8rem; font-weight:600; white-space:nowrap; }
+  .tag.hit { background:var(--bad-bg); color:var(--bad-ink); }
+  .tag.none { background:var(--ok-bg); color:var(--ok-ink); }
+  .scroll { overflow-x:auto; }
+  footer { color:var(--muted); font-size:.8rem; padding:0 16px 32px; max-width:900px; margin:0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Exclusion Screening Checker</h1>
+  <p>Check names against the HHS-OIG List of Excluded Individuals/Entities (LEIE)</p>
+</header>
+<main>
+  <div id="banner" class="banner">Loading data…</div>
+
+  <div class="card">
+    <label for="input"><strong>Names to check</strong></label>
+    <p class="hint">One per line: <em>First Last</em>, <em>Last, First</em>, or a business name.
+       Add a 10-digit NPI on the line to match by NPI too. Your list is checked in this browser and is never uploaded.</p>
+    <textarea id="input" placeholder="Jane Smith&#10;Doe, John 1234567890&#10;Acme Medical Supply LLC"></textarea>
+    <div class="row">
+      <button id="run" disabled>Check names</button>
+      <label class="secondary" style="cursor:pointer">
+        <input id="file" type="file" accept=".txt,.csv" hidden>
+        <span class="hint" style="text-decoration:underline">…or load a .txt / .csv file</span>
+      </label>
+    </div>
+  </div>
+
+  <div id="results" class="card" hidden>
+    <div class="row" style="justify-content:space-between;margin-top:0">
+      <strong id="summary"></strong>
+      <button id="download" class="secondary">Download results (CSV)</button>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Input</th><th>Result</th><th>Matched record</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table></div>
+  </div>
+</main>
+<footer>
+  A match here is a lead to check, not proof of exclusion. Names can be shared by different people.
+  Before acting, confirm any hit on the official OIG search at exclusions.oig.hhs.gov using SSN or EIN.
+  This tool is a screening aid, not legal advice. Data is refreshed from OIG's monthly file.
+</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+let DATA = null, results = [];
+
+const norm = s => (s || "").toUpperCase().replace(/[^A-Z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function buildIndex(d) {
+  const person = new Map(), biz = new Map(), npi = new Map();
+  const add = (m, k, row) => { if (!k) return; (m.get(k) || m.set(k, []).get(k)).push(row); };
+  for (const r of d.rows) {
+    const [last, first, , bus, n] = r;
+    if (bus) add(biz, norm(bus), r);
+    if (last && first) add(person, norm(last) + "|" + norm(first).split(" ")[0], r);
+    if (n && /^\d{10}$/.test(n)) add(npi, n, r);
+  }
+  return { person, biz, npi };
+}
+
+function describe(r) {
+  const name = r[3] || [r[1], r[2], r[0]].filter(Boolean).join(" ");
+  const d = r[8] && r[8].length === 8 ? `${r[8].slice(0,4)}-${r[8].slice(4,6)}-${r[8].slice(6)}` : r[8];
+  return `${name} · ${r[5] || "—"} · ${r[6] || "—"} · type ${r[7] || "—"} · excluded ${d || "—"}`;
+}
+
+function checkLine(line, idx) {
+  let text = line.trim();
+  const npiMatch = text.match(/\b\d{10}\b/);
+  const npi = npiMatch ? npiMatch[0] : "";
+  if (npi) text = text.replace(npi, " ");
+  text = text.replace(/["\t;]+/g, " ").replace(/\s+/g, " ").replace(/^[, ]+|[, ]+$/g, "");
+
+  const hits = new Map(); // row -> reason
+  if (npi && idx.npi.has(npi)) idx.npi.get(npi).forEach(r => hits.set(r, "NPI match"));
+
+  if (text) {
+    if (idx.biz.has(norm(text))) idx.biz.get(norm(text)).forEach(r => hits.set(r, "Business name match"));
+    let first, last;
+    if (text.includes(",")) {
+      const [a, b] = text.split(",");
+      last = norm(a); first = norm(b).split(" ")[0];
+    } else {
+      const t = norm(text).split(" ");
+      if (t.length >= 2) { first = t[0]; last = t[t.length - 1]; }
+    }
+    if (first && last && idx.person.has(last + "|" + first))
+      idx.person.get(last + "|" + first).forEach(r => { if (!hits.has(r)) hits.set(r, "Name match"); });
+  }
+  return { input: line.trim(), hits: [...hits.entries()] };
+}
+
+function run() {
+  const lines = $("input").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  const idx = DATA.index;
+  results = lines.map(l => checkLine(l, idx));
+  const flagged = results.filter(r => r.hits.length).length;
+  $("summary").textContent = `${results.length} checked · ${flagged} possible match${flagged === 1 ? "" : "es"}`;
+  $("tbody").innerHTML = results.map(r => {
+    const tag = r.hits.length ? '<span class="tag hit">Possible match</span>' : '<span class="tag none">No match</span>';
+    const rec = r.hits.length ? r.hits.slice(0, 5).map(([row, why]) => `${esc(why)}: ${esc(describe(row))}`).join("<br>") : "—";
+    return `<tr><td>${esc(r.input)}</td><td>${tag}</td><td>${rec}</td></tr>`;
+  }).join("");
+  $("results").hidden = false;
+}
+
+function downloadCsv() {
+  const q = s => `"${String(s).replace(/"/g, '""')}"`;
+  const lines = ["Input,Result,Matched record"].concat(results.map(r =>
+    [q(r.input), q(r.hits.length ? "Possible match" : "No match"),
+     q(r.hits.map(([row, why]) => `${why}: ${describe(row)}`).join(" | "))].join(",")));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+  a.download = "exclusion-check-results.csv";
+  a.click();
+}
+
+async function init() {
+  try {
+    const [d, m] = await Promise.all([
+      fetch("data/leie.json", { cache: "no-cache" }).then(r => r.json()),
+      fetch("data/meta.json", { cache: "no-cache" }).then(r => r.json())
+    ]);
+    d.index = buildIndex(d);
+    DATA = d;
+    const b = $("banner");
+    if (m.sample) {
+      b.className = "banner sample";
+      b.textContent = "Showing placeholder sample data (3 fake records). The real OIG list loads after the first scheduled update runs.";
+    } else {
+      b.className = "banner ok";
+      const when = m.fetched_at ? new Date(m.fetched_at).toLocaleString() : "unknown";
+      b.textContent = `${m.record_count.toLocaleString()} active exclusions · data last refreshed ${when}`;
+    }
+    $("run").disabled = false;
+  } catch (e) {
+    $("banner").className = "banner sample";
+    $("banner").textContent = "Could not load the exclusion data. If you opened this file directly from disk, host it (see README) or run a local server.";
+  }
+}
+
+$("run").addEventListener("click", run);
+$("download").addEventListener("click", downloadCsv);
+$("file").addEventListener("change", async e => {
+  const f = e.target.files[0];
+  if (f) { $("input").value = await f.text(); }
+});
+init();
+</script>
+</body>
+</html>
